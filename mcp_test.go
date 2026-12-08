@@ -41,13 +41,16 @@ func TestMCPServer(t *testing.T) {
 
 func TestClients(t *testing.T) {
 	server := testServer()
+	emptyServer := mcp.NewServer(&mcp.Implementation{Name: "empty", Version: "1"}, nil)
 	for _, tc := range []struct {
 		name    string
 		handler http.Handler
+		empty   bool
 	}{
-		{"SSEClient", mcp.NewSSEHandler(func(*http.Request) *mcp.Server { return server }, nil)},
-		{"StreamableHTTPClient", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)},
-		{"StdioClient", nil},
+		{"SSEClient", mcp.NewSSEHandler(func(*http.Request) *mcp.Server { return server }, nil), false},
+		{"StreamableHTTPClient", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil), false},
+		{"StreamableHTTPClient", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return emptyServer }, nil), true},
+		{"StdioClient", nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -74,9 +77,15 @@ func TestClients(t *testing.T) {
 			_, err := rt.RunString(fmt.Sprintf(`var client = new %s(%s);
      if (!client.ping()) throw new Error("ping failed");
      let tools = client.listAllTools({}).tools;
-     if (tools.length !== 1 || tools[0].name !== "greet") throw new Error("list failed");
-     let result = client.callTool({name: "greet", arguments: {name: "k6"}});
-     if (result.content[0].text !== "Hello k6") throw new Error("call failed");`, tc.name, config))
+     if (%t) {
+       for (const list of [tools, client.listAllResources({}).resources, client.listAllPrompts({}).prompts]) {
+         if (!Array.isArray(list) || list.length !== 0) throw new Error("empty list must be an array");
+       }
+     } else {
+       if (tools.length !== 1 || tools[0].name !== "greet") throw new Error("list failed");
+       let result = client.callTool({name: "greet", arguments: {name: "k6"}});
+       if (result.content[0].text !== "Hello k6") throw new Error("call failed");
+     }`, tc.name, config, tc.empty))
 			if err != nil {
 				t.Fatal(err)
 			}
