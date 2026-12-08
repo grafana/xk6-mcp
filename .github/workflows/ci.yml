@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Check formatting
+        run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: go test -race ./...
+      - name: Check vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...
+      - name: Build k6 extension
+        run: |
+          go run go.k6.io/xk6/cmd/xk6@v1.5.1 build $(go list -m -f '{{.Version}}' go.k6.io/k6/v2) \
+            --with github.com/dgzlopes/xk6-mcp=. \
+            --replace github.com/gorilla/websocket=github.com/gorilla/websocket@v1.5.4-0.20240701034025-d67f41855da4 \
+            --replace golang.org/x/crypto=golang.org/x/crypto@v0.60.0
+      - name: Check binary vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 -mode=binary ./k6

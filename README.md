@@ -7,6 +7,9 @@ A k6 extension for testing [Model Context Protocol (MCP)](https://modelcontextpr
 
 ## Installation
 
+Building this extension requires Go 1.27.4 or later and k6 v2. It has been verified with k6 v2.4.0.
+The extension negotiates MCP protocol 2025-11-25 to preserve support for `ping`.
+
 1. First, ensure you have [xk6](https://github.com/grafana/xk6) installed:
 ```bash
 go install go.k6.io/xk6/cmd/xk6@latest
@@ -14,8 +17,12 @@ go install go.k6.io/xk6/cmd/xk6@latest
 
 2. Build a k6 binary with the xk6-mcp extension:
 ```bash
-xk6 build --with github.com/dgzlopes/xk6-mcp
+xk6 build v2.4.0 --with github.com/dgzlopes/xk6-mcp \
+  --replace github.com/gorilla/websocket=github.com/gorilla/websocket@v1.5.4-0.20240701034025-d67f41855da4 \
+  --replace golang.org/x/crypto=golang.org/x/crypto@v0.60.0
 ```
+
+The temporary overrides fix vulnerabilities in k6 dependencies until a k6 release includes fixes.
 
 3. Import the mcp module in your script, at the top of your test script:
 ```javascript

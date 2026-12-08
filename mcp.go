@@ -12,10 +12,10 @@ import (
 	"github.com/grafana/sobek"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/sirupsen/logrus"
-	"go.k6.io/k6/js/common"
-	"go.k6.io/k6/js/modules"
-	"go.k6.io/k6/lib"
-	"go.k6.io/k6/metrics"
+	"go.k6.io/k6/v2/js/common"
+	"go.k6.io/k6/v2/js/modules"
+	"go.k6.io/k6/v2/lib"
+	"go.k6.io/k6/v2/metrics"
 )
 
 func init() {
@@ -24,8 +24,6 @@ func init() {
 
 // MCP is the root module struct
 type MCP struct{}
-
-var mcp_metrics *mcpMetrics
 
 // NewModuleInstance initializes a new module instance
 func (*MCP) NewModuleInstance(vu modules.VU) modules.Instance {
@@ -37,26 +35,28 @@ func (*MCP) NewModuleInstance(vu modules.VU) modules.Instance {
 	mcp_request_count, _ := env.Registry.NewMetric("mcp_request_count", metrics.Counter)
 	mcp_request_errors, _ := env.Registry.NewMetric("mcp_request_errors", metrics.Counter)
 
-	mcp_metrics = &mcpMetrics{
+	mcpMetrics := &mcpMetrics{
 		RequestDuration: mcp_request_duration,
 		RequestCount:    mcp_request_count,
 		RequestErrors:   mcp_request_errors,
 	}
 
-	mcp_metrics.TagsAndMeta = &metrics.TagsAndMeta{
+	mcpMetrics.TagsAndMeta = &metrics.TagsAndMeta{
 		Tags: env.Registry.RootTagSet(),
 	}
 
 	return &MCPInstance{
-		vu:     vu,
-		logger: logger,
+		vu:      vu,
+		logger:  logger,
+		metrics: mcpMetrics,
 	}
 }
 
 // MCPInstance represents an instance of the MCP module
 type MCPInstance struct {
-	vu     modules.VU
-	logger logrus.FieldLogger
+	vu      modules.VU
+	logger  logrus.FieldLogger
+	metrics *mcpMetrics
 }
 
 type mcpMetrics struct {
@@ -85,6 +85,7 @@ type Client struct {
 	session *mcp.ClientSession
 
 	k6_state *lib.State
+	metrics  *mcpMetrics
 }
 
 // Exports defines the JavaScript-accessible functions
@@ -113,7 +114,7 @@ func (m *MCPInstance) newStdioClient(c sobek.ConstructorCall, rt *sobek.Runtime)
 		cmd.Stderr = os.Stderr
 	}
 
-	transport := mcp.NewCommandTransport(cmd)
+	transport := &mcp.CommandTransport{Command: cmd}
 
 	clientObj := m.connect(rt, transport, false)
 	var client *Client
@@ -124,6 +125,7 @@ func (m *MCPInstance) newStdioClient(c sobek.ConstructorCall, rt *sobek.Runtime)
 	return rt.ToValue(&Client{
 		session:  client.session,
 		k6_state: m.vu.State(),
+		metrics:  m.metrics,
 	}).ToObject(rt)
 }
 
@@ -133,9 +135,10 @@ func (m *MCPInstance) newSSEClient(c sobek.ConstructorCall, rt *sobek.Runtime) *
 		common.Throw(rt, fmt.Errorf("invalid config: %w", err))
 	}
 
-	transport := mcp.NewSSEClientTransport(cfg.BaseURL, &mcp.SSEClientTransportOptions{
+	transport := &mcp.SSEClientTransport{
+		Endpoint:   cfg.BaseURL,
 		HTTPClient: m.newk6HTTPClient(),
-	})
+	}
 
 	clientObj := m.connect(rt, transport, true)
 	var client *Client
@@ -146,6 +149,7 @@ func (m *MCPInstance) newSSEClient(c sobek.ConstructorCall, rt *sobek.Runtime) *
 	return rt.ToValue(&Client{
 		session:  client.session,
 		k6_state: m.vu.State(),
+		metrics:  m.metrics,
 	}).ToObject(rt)
 }
 
@@ -155,9 +159,10 @@ func (m *MCPInstance) newStreamableHTTPClient(c sobek.ConstructorCall, rt *sobek
 		common.Throw(rt, fmt.Errorf("invalid config: %w", err))
 	}
 
-	transport := mcp.NewStreamableClientTransport(cfg.BaseURL, &mcp.StreamableClientTransportOptions{
+	transport := &mcp.StreamableClientTransport{
+		Endpoint:   cfg.BaseURL,
 		HTTPClient: m.newk6HTTPClient(),
-	})
+	}
 
 	clientObj := m.connect(rt, transport, false)
 	var client *Client
@@ -168,6 +173,7 @@ func (m *MCPInstance) newStreamableHTTPClient(c sobek.ConstructorCall, rt *sobek
 	return rt.ToValue(&Client{
 		session:  client.session,
 		k6_state: m.vu.State(),
+		metrics:  m.metrics,
 	}).ToObject(rt)
 }
 
@@ -191,21 +197,30 @@ func (m *MCPInstance) newk6HTTPClient() *http.Client {
 }
 
 func (m *MCPInstance) connect(rt *sobek.Runtime, transport mcp.Transport, isSSE bool) *sobek.Object {
-	var ctx context.Context
-	var cancel context.CancelFunc
-	if isSSE {
-		ctx = context.Background()
-		cancel = func() {}
-	} else {
-		ctx, cancel = context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithCancel(m.vu.Context())
+	var timer *time.Timer
+	if !isSSE {
+		timer = time.AfterFunc(30*time.Second, cancel)
 	}
-	defer cancel()
 
-	client := mcp.NewClient("k6", "1.0.0", nil)
-	session, err := client.Connect(ctx, transport)
+	client := mcp.NewClient(&mcp.Implementation{Name: "k6", Version: "1.0.0"}, nil)
+	// shortcut: the newer MCP protocol removes ping, upgrade when the public ping API changes.
+	session, err := client.Connect(ctx, transport, &mcp.ClientSessionOptions{ProtocolVersion: "2025-11-25"})
+	if timer != nil {
+		timer.Stop()
+	}
+	if err == nil && ctx.Err() != nil {
+		err = ctx.Err()
+		_ = session.Close()
+	}
 	if err != nil {
+		cancel()
 		common.Throw(rt, fmt.Errorf("connection error: %w", err))
 	}
+	context.AfterFunc(m.vu.Context(), func() {
+		cancel()
+		_ = session.Close()
+	})
 
 	return rt.ToValue(&Client{session: session}).ToObject(rt)
 }
@@ -407,7 +422,7 @@ func (c *Client) ListAllPrompts(r ListAllPromptsParams) (*ListAllPromptsResult, 
 func pushRequestMetrics(client *Client, method string, duration time.Duration, err error) {
 	metrics.PushIfNotDone(context.Background(), client.k6_state.Samples, metrics.Sample{
 		TimeSeries: metrics.TimeSeries{
-			Metric: mcp_metrics.RequestDuration,
+			Metric: client.metrics.RequestDuration,
 			Tags: client.k6_state.Tags.GetCurrentValues().Tags.With(
 				"method", method,
 			),
@@ -418,7 +433,7 @@ func pushRequestMetrics(client *Client, method string, duration time.Duration, e
 
 	metrics.PushIfNotDone(context.Background(), client.k6_state.Samples, metrics.Sample{
 		TimeSeries: metrics.TimeSeries{
-			Metric: mcp_metrics.RequestCount,
+			Metric: client.metrics.RequestCount,
 			Tags: client.k6_state.Tags.GetCurrentValues().Tags.With(
 				"method", method,
 			),
@@ -430,7 +445,7 @@ func pushRequestMetrics(client *Client, method string, duration time.Duration, e
 	if err != nil {
 		metrics.PushIfNotDone(context.Background(), client.k6_state.Samples, metrics.Sample{
 			TimeSeries: metrics.TimeSeries{
-				Metric: mcp_metrics.RequestErrors,
+				Metric: client.metrics.RequestErrors,
 				Tags: client.k6_state.Tags.GetCurrentValues().Tags.With(
 					"method", method,
 				),
