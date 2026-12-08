@@ -204,6 +204,7 @@ func (m *MCPInstance) connect(rt *sobek.Runtime, transport mcp.Transport, isSSE 
 	}
 
 	client := mcp.NewClient(&mcp.Implementation{Name: "k6", Version: "1.0.0"}, nil)
+	// shortcut: the newer MCP protocol removes ping, upgrade when the public ping API changes.
 	session, err := client.Connect(ctx, transport, &mcp.ClientSessionOptions{ProtocolVersion: "2025-11-25"})
 	if timer != nil {
 		timer.Stop()
